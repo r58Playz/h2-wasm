@@ -581,11 +581,13 @@ async fn recv_connection_header() {
             .send_frame(req(7, "transfer-encoding", "chunked"))
             .await;
         client.send_frame(req(9, "upgrade", "HTTP/2")).await;
+        client.send_frame(req(11, "te", "gzip")).await;
         client.recv_frame(frames::reset(1).protocol_error()).await;
         client.recv_frame(frames::reset(3).protocol_error()).await;
         client.recv_frame(frames::reset(5).protocol_error()).await;
         client.recv_frame(frames::reset(7).protocol_error()).await;
         client.recv_frame(frames::reset(9).protocol_error()).await;
+        client.recv_frame(frames::reset(11).protocol_error()).await;
     };
 
     let srv = async move {
