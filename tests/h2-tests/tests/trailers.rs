@@ -109,3 +109,36 @@ async fn send_trailers_immediately() {
 fn recv_trailers_without_eos() {
     // This should be a protocol error?
 }
+
+#[tokio::test]
+async fn recv_trailers_with_connection_header() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        // the request stays open, so the trailers don't close the stream
+        srv.recv_frame(frames::headers(1).request("POST", "https://example.com/"))
+            .await;
+        srv.send_frame(frames::headers(1).response(200)).await;
+        srv.send_frame(frames::headers(1).field("upgrade", "h2").eos())
+            .await;
+        srv.recv_frame(frames::reset(1).protocol_error()).await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.unwrap();
+
+        let request = Request::post("https://example.com/").body(()).unwrap();
+        let (response, _stream) = client.send_request(request, false).unwrap();
+        let mut body = conn.drive(response).await.unwrap().into_body();
+        let err = conn
+            .drive(poll_fn(|cx| body.poll_trailers(cx)))
+            .await
+            .expect_err("trailers");
+        assert_eq!(err.reason(), Some(Reason::PROTOCOL_ERROR));
+    };
+
+    join(srv, client).await;
+}

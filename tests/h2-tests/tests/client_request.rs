@@ -672,6 +672,136 @@ async fn request_with_connection_headers() {
 }
 
 #[tokio::test]
+async fn recv_response_with_connection_headers() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let headers = [
+        ("connection", "close"),
+        ("keep-alive", "timeout=5"),
+        ("proxy-connection", "keep-alive"),
+        ("upgrade", "h2"),
+        ("te", "gzip"),
+    ];
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        for (i, (name, val)) in headers.iter().copied().enumerate() {
+            let id = i as u32 * 2 + 1;
+            srv.recv_frame(
+                frames::headers(id)
+                    .request("GET", "https://example.com/")
+                    .eos(),
+            )
+            .await;
+            srv.send_frame(frames::headers(id).response(103).field(name, val))
+                .await;
+            srv.send_frame(frames::headers(id).response(200).field(name, val).eos())
+                .await;
+        }
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+
+        for (name, val) in headers {
+            let request = Request::get("https://example.com/").body(()).unwrap();
+            let (response, _) = client.send_request(request, true).unwrap();
+            let response = conn.drive(response).await.expect(name);
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()[name], val);
+        }
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn recv_response_with_transfer_encoding() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(
+            frames::headers(1)
+                .response(200)
+                .field("transfer-encoding", "chunked"),
+        )
+        .await;
+        srv.recv_frame(frames::reset(1).protocol_error()).await;
+    };
+
+    let client = async move {
+        let (mut client, mut conn) = client::handshake(io).await.expect("handshake");
+
+        let request = Request::get("https://example.com/").body(()).unwrap();
+        let (response, _) = client.send_request(request, true).unwrap();
+        let err = conn.drive(response).await.expect_err("response");
+        assert_eq!(err.reason(), Some(Reason::PROTOCOL_ERROR));
+        conn.await.expect("client");
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
+async fn recv_late_response_with_connection_header_is_ignored() {
+    h2_support::trace_init!();
+    let (io, mut srv) = mock::new();
+
+    let srv = async move {
+        let settings = srv.assert_client_handshake().await;
+        assert_default_settings!(settings);
+        srv.recv_frame(
+            frames::headers(1)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.recv_frame(frames::reset(1).cancel()).await;
+        srv.send_frame(frames::headers(1).response(200).field("upgrade", "h2"))
+            .await;
+        srv.recv_frame(
+            frames::headers(3)
+                .request("GET", "https://example.com/")
+                .eos(),
+        )
+        .await;
+        srv.send_frame(frames::headers(3).response(200).eos()).await;
+    };
+
+    let client = async move {
+        // a reset for an error of our own would close the connection
+        let (mut client, mut conn) = client::Builder::new()
+            .max_local_error_reset_streams(Some(0))
+            .handshake::<_, Bytes>(io)
+            .await
+            .expect("handshake");
+
+        let request = || Request::get("https://example.com/").body(()).unwrap();
+        let canceled = client.send_request(request(), true).unwrap();
+        conn.drive(idle_ms(10)).await;
+        drop(canceled);
+        conn.drive(idle_ms(10)).await;
+
+        let (response, _) = client.send_request(request(), true).unwrap();
+        let response = conn.drive(response).await.expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+    };
+
+    join(srv, client).await;
+}
+
+#[tokio::test]
 async fn connection_close_notifies_response_future() {
     h2_support::trace_init!();
     let (io, mut srv) = mock::new();

@@ -888,17 +888,21 @@ impl HeaderBlock {
             match header {
                 Field { name, value } => {
                     // Connection level header fields are not supported and must
-                    // result in a protocol error.
+                    // result in a protocol error. In a response, which has a
+                    // `:status`, only transfer-encoding does: Chromium accepts the
+                    // others, and proxies pass on the `upgrade` Apache sends.
+                    let is_response = self.pseudo.status.is_some();
 
-                    if name == header::CONNECTION
-                        || name == header::TRANSFER_ENCODING
-                        || name == header::UPGRADE
-                        || name == "keep-alive"
-                        || name == "proxy-connection"
+                    if name == header::TRANSFER_ENCODING
+                        || (!is_response
+                            && (name == header::CONNECTION
+                                || name == header::UPGRADE
+                                || name == "keep-alive"
+                                || name == "proxy-connection"))
                     {
                         tracing::trace!("load_hpack; connection level header");
                         malformed = true;
-                    } else if name == header::TE && value != "trailers" {
+                    } else if !is_response && name == header::TE && value != "trailers" {
                         tracing::trace!(
                             "load_hpack; TE header not set to trailers; val={:?}",
                             value
